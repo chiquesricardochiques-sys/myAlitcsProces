@@ -29,6 +29,10 @@ import (
 	"projects-api/internal/modules/tarefas"
 
 	weeklySchedule "projects-api/internal/modules/weekly_schedule"
+
+
+
+	recursos "projects-api/internal/modules/recurssos"
 )
 
 func cors() gin.HandlerFunc {
@@ -96,5 +100,7 @@ func Setup(db *sql.DB) *gin.Engine {
 	fixedexpenses.Register(api, db)
 	subscriptions.Register(api, db)
 
+	// Recursos
+	recursos.Register(api, db)
 	return router
 }

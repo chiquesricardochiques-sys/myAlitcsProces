@@ -33,6 +33,12 @@ import (
 
 
 	recursos "projects-api/internal/modules/recurssos"
+
+
+	colagoradores "projects-api/internal/modules/colagoradores"
+
+	analisevenda "projects-api/internal/modules/analis_venda"
+
 )
 
 func cors() gin.HandlerFunc {
@@ -86,6 +92,7 @@ func Setup(db *sql.DB) *gin.Engine {
 	tarefas.Register(api, db)
 
 	// Pessoas e relacionamentos
+	colagoradores.Register(api, db)
 	collaborators.Register(api, db)
 	partnerships.Register(api, db)
 	sponsors.Register(api, db)
@@ -99,6 +106,10 @@ func Setup(db *sql.DB) *gin.Engine {
 	fixedpayables.Register(api, db)
 	fixedexpenses.Register(api, db)
 	subscriptions.Register(api, db)
+
+
+	// ANÁLISE DE VENDAS
+	analisevenda.RegisterRoutes(api, db)
 
 	// Recursos
 	recursos.Register(api, db)

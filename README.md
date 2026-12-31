@@ -64,3 +64,15 @@ Erros vêm como `{ "erro": "mensagem" }`.
 
 - Eventos que dependem do relógio (`conta_vencendo`, `prazo_estourado`, `rotina_atrasada`, `entrega_atrasada`) disparam quando a pessoa muda o status para esse valor. Não existe agendador automático ainda.
 - `go test ./...` roda os testes de validação dos campos (não precisam de banco).
+
+## Aparelho de aprendizado (módulo `aprendizado`)
+
+Ferramenta separada, no mesmo servidor. Tabelas `ap_*` (rode `04_aprendizado.sql`, e `05_aprendizado_seed.sql` se quiser os 2 temas de exemplo).
+Um tema pode ser ligado a um projeto (`projeto_id`); sem projeto ele vive sozinho.
+
+Rotas em `/api/aprender`: `resumo`, `temas` (`?projeto_id=`), `temas/:id` (GET/PUT/DELETE), `temas/:id/perguntas`,
+`temas/:id/blocos`, `blocos/:id`, `blocos/:id/topicos`, `topicos/:id`, `topicos/:id/itens`, `itens/:id`,
+`temas/:id/encontros/:tipo` (PUT remarca) e `.../concluir` (POST), `temas/:id/sessoes`, `grade` (GET `?de=&ate=`, POST), `grade/:id` (PUT/DELETE), `grade/:id/marcar`.
+
+O servidor calcula progresso, próximo passo, encontros atrasados, "para depois" (peso < 40), bloco semanal (vez do tópico, reinício toda segunda) e sequência de dias.
+Testes das regras: `go test ./internal/modules/aprendizado/`.

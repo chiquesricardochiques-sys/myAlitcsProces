@@ -10,8 +10,11 @@ import (
 
 	"gestor-api/internal/events"
 	"gestor-api/internal/httpx"
+	"gestor-api/internal/modules/aprendizado"
 	"gestor-api/internal/modules/automacao"
+	"gestor-api/internal/modules/competencias"
 	"gestor-api/internal/modules/core"
+	"gestor-api/internal/modules/painel"
 	"gestor-api/internal/modules/registros"
 	"gestor-api/internal/platform"
 )
@@ -41,6 +44,8 @@ func Setup(db *sql.DB) *gin.Engine {
 		core.NewModule(db, bus),
 		registros.NewModule(db, bus),
 		automacao.NewModule(db, bus),
+		aprendizado.NewModule(db),                        // ferramenta separada: tabelas ap_*
+		competencias.NewModule(db), painel.NewModule(db), // competências (cp_*) e painel da capa (só leitura)
 	}
 
 	api := r.Group("/api")

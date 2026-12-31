@@ -243,6 +243,7 @@ type HorarioInput struct {
 	Repete     bool    `json:"repete"`
 	InicioMin  int     `json:"inicio_min"`
 	DuracaoMin int     `json:"duracao_min"`
+	Forcar     bool    `json:"forcar"` // marcar mesmo com choque de horário
 }
 
 type MarcaInput struct {

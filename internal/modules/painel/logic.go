@@ -40,6 +40,9 @@ var abertos = map[string]bool{
 	"oferecida": true, "ajustar": true,
 }
 
+// Aberto diz se o status ainda pede algo de você.
+func Aberto(status string) bool { return abertos[status] }
+
 var vencidosPorStatus = map[string]bool{"atrasada": true, "atrasado": true, "estourada": true}
 
 // Tipos de situação de um registro.

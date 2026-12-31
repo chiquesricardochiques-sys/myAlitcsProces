@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"gestor-api/internal/horarios"
 	"gestor-api/internal/httpx"
 )
 
@@ -1028,9 +1029,28 @@ func (s *Service) validaHorario(ctx context.Context, in HorarioInput) (gradeRow,
 	return g, nil
 }
 
+// Confere com a agenda (e com os outros horários de estudo). A pessoa pode
+// seguir mesmo assim mandando forcar=true. Sem as tabelas da agenda, não bloqueia.
+func (s *Service) conferirChoque(ctx context.Context, in HorarioInput, ignorarID uint64) error {
+	if in.Forcar {
+		return nil
+	}
+	l, err := horarios.Buscar(ctx, s.repo.DB, horarios.Candidato{
+		Data: in.Data, Repete: in.Repete, InicioMin: in.InicioMin, DuracaoMin: in.DuracaoMin,
+		IgnorarOrigem: horarios.OrigemEstudo, IgnorarID: ignorarID,
+	})
+	if err != nil || len(l) == 0 {
+		return nil
+	}
+	return horarios.ErroConflito(l)
+}
+
 func (s *Service) CriarHorario(ctx context.Context, in HorarioInput) (uint64, error) {
 	g, err := s.validaHorario(ctx, in)
 	if err != nil {
+		return 0, err
+	}
+	if err := s.conferirChoque(ctx, in, 0); err != nil {
 		return 0, err
 	}
 	return s.repo.InserirGrade(ctx, g)
@@ -1046,6 +1066,9 @@ func (s *Service) AtualizarHorario(ctx context.Context, id uint64, in HorarioInp
 	}
 	g, err := s.validaHorario(ctx, in)
 	if err != nil {
+		return err
+	}
+	if err := s.conferirChoque(ctx, in, id); err != nil {
 		return err
 	}
 	g.ID = id

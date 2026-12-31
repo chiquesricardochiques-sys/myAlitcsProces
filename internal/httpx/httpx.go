@@ -11,8 +11,9 @@ import (
 
 // Erro com status HTTP. Os serviços devolvem estes; o controller só chama Responder.
 type Erro struct {
-	Status int
-	Msg    string
+	Status    int
+	Msg       string
+	Conflitos any // preenchido quando o erro é um choque de horário
 }
 
 func (e *Erro) Error() string { return e.Msg }
@@ -26,6 +27,10 @@ func Conflito(msg string) error { return &Erro{Status: http.StatusConflict, Msg:
 func Responder(c *gin.Context, err error) {
 	var e *Erro
 	if errors.As(err, &e) {
+		if e.Conflitos != nil {
+			c.JSON(e.Status, gin.H{"erro": e.Msg, "conflitos": e.Conflitos})
+			return
+		}
 		c.JSON(e.Status, gin.H{"erro": e.Msg})
 		return
 	}

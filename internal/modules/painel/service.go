@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"gestor-api/internal/horarios"
 )
 
 type Service struct {
@@ -37,6 +39,7 @@ func (s *Service) Painel(ctx context.Context) (*Painel, error) {
 		fn   func(context.Context, string) ([]Indicador, error)
 	}{
 		{"projetos", s.projetos},
+		{"agenda", s.agenda},
 		{"estudo", s.estudo},
 		{"competencias", s.competencias},
 	}
@@ -50,9 +53,10 @@ func (s *Service) Painel(ctx context.Context) (*Painel, error) {
 	}
 
 	Ordenar(p.Indicadores)
-	nomes := map[string]string{"projetos": "Projetos", "estudo": "Estudo", "competencias": "Competências"}
+	nomes := map[string]string{"projetos": "Projetos", "agenda": "Agenda", "estudo": "Estudo", "competencias": "Competências"}
+	ordemOrigens := []string{"projetos", "agenda", "estudo", "competencias"}
 	por := map[string]*Origem{}
-	for _, o := range []string{"projetos", "estudo", "competencias"} {
+	for _, o := range ordemOrigens {
 		por[o] = &Origem{Origem: o, Nome: nomes[o]}
 	}
 	for i := range p.Indicadores {
@@ -70,7 +74,7 @@ func (s *Service) Painel(ctx context.Context) (*Painel, error) {
 			p.Semaforo.Info++
 		}
 	}
-	for _, o := range []string{"projetos", "estudo", "competencias"} {
+	for _, o := range ordemOrigens {
 		p.Origens = append(p.Origens, *por[o])
 	}
 	return p, nil
@@ -328,6 +332,74 @@ func (s *Service) competencias(ctx context.Context, hoje string) ([]Indicador, e
 	if len(semNota) > 0 {
 		out = append(out, Indicador{ID: "comp:sem_nota", Origem: "competencias", Tipo: "sem_nota", Severidade: Info,
 			Titulo: plural(len(semNota), "competência sem nota", "competências sem nota"), Texto: resumo(semNota), N: len(semNota), Rota: rota})
+	}
+	return out, nil
+}
+
+// ---------- agenda ----------
+
+func (s *Service) agenda(ctx context.Context, hoje string) ([]Indicador, error) {
+	itens, err := horarios.Carregar(ctx, s.db, hoje, somaDias(hoje, 6))
+	if err != nil {
+		return nil, err
+	}
+	horarios.MarcarConflitos(itens)
+	horarios.Ordenar(itens)
+
+	agora := s.agora()
+	min := agora.Hour()*60 + agora.Minute()
+	amanha := somaDias(hoje, 1)
+
+	var hojeTodos, obrigHoje, obrigAmanha []horarios.Item
+	choques := 0
+	for _, it := range itens {
+		if it.Conflito {
+			choques++
+		}
+		if it.InicioMin < 0 || it.Estado != "" {
+			continue
+		}
+		if it.Data == hoje && it.Origem == horarios.OrigemAgenda {
+			hojeTodos = append(hojeTodos, it)
+			if it.Obrigatorio && it.InicioMin+it.DuracaoMin > min {
+				obrigHoje = append(obrigHoje, it)
+			}
+		}
+		if it.Data == amanha && it.Origem == horarios.OrigemAgenda && it.Obrigatorio {
+			obrigAmanha = append(obrigAmanha, it)
+		}
+	}
+	lista := func(l []horarios.Item) string {
+		var p []string
+		for i, it := range l {
+			if i == 3 {
+				p = append(p, fmt.Sprintf("+%d", len(l)-3))
+				break
+			}
+			p = append(p, horarios.Hora(it.InicioMin)+" "+it.Titulo)
+		}
+		return strings.Join(p, " · ")
+	}
+	rota := Rota{Tela: "Agenda"}
+	var out []Indicador
+	if len(obrigHoje) > 0 {
+		out = append(out, Indicador{ID: "ag:obrig_hoje", Origem: "agenda", Tipo: "obrigatorio_hoje", Severidade: Atencao,
+			Titulo: plural(len(obrigHoje), "compromisso que não pode faltar hoje", "compromissos que não podem faltar hoje"),
+			Texto:  lista(obrigHoje), N: len(obrigHoje), Rota: rota})
+	}
+	if len(hojeTodos) > len(obrigHoje) {
+		out = append(out, Indicador{ID: "ag:hoje", Origem: "agenda", Tipo: "hoje", Severidade: Info,
+			Titulo: plural(len(hojeTodos), "compromisso hoje", "compromissos hoje"), Texto: lista(hojeTodos), N: len(hojeTodos), Rota: rota})
+	}
+	if len(obrigAmanha) > 0 {
+		out = append(out, Indicador{ID: "ag:obrig_amanha", Origem: "agenda", Tipo: "obrigatorio_amanha", Severidade: Info,
+			Titulo: plural(len(obrigAmanha), "compromisso que não pode faltar amanhã", "compromissos que não podem faltar amanhã"),
+			Texto:  lista(obrigAmanha), N: len(obrigAmanha), Rota: rota})
+	}
+	if choques > 0 {
+		out = append(out, Indicador{ID: "ag:choques", Origem: "agenda", Tipo: "choque", Severidade: Atencao,
+			Titulo: plural(choques, "horário em choque nos próximos 7 dias", "horários em choque nos próximos 7 dias"),
+			Texto:  "Dois compromissos no mesmo horário. Abra a agenda para resolver.", N: choques, Rota: rota})
 	}
 	return out, nil
 }

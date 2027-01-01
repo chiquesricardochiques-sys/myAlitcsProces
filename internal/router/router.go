@@ -13,10 +13,17 @@ import (
 	"gestor-api/internal/modules/agenda"
 	"gestor-api/internal/modules/aprendizado"
 	"gestor-api/internal/modules/automacao"
+	"gestor-api/internal/modules/colaboradores"
 	"gestor-api/internal/modules/competencias"
 	"gestor-api/internal/modules/core"
+	"gestor-api/internal/modules/frequencias"
+	"gestor-api/internal/modules/gatilhos"
+	"gestor-api/internal/modules/habitos"
+	"gestor-api/internal/modules/meudia"
 	"gestor-api/internal/modules/painel"
+	"gestor-api/internal/modules/recursos"
 	"gestor-api/internal/modules/registros"
+	"gestor-api/internal/modules/revisoes"
 	"gestor-api/internal/platform"
 )
 
@@ -47,6 +54,13 @@ func Setup(db *sql.DB) *gin.Engine {
 		automacao.NewModule(db, bus),
 		aprendizado.NewModule(db),                                              // ferramenta separada: tabelas ap_*
 		competencias.NewModule(db), agenda.NewModule(db), painel.NewModule(db), // competências (cp_*) e painel da capa (só leitura)
+		habitos.NewModule(db),       // hábitos: tabelas hb_*
+		frequencias.NewModule(db),   // frequências: tabelas fr_*
+		gatilhos.NewModule(db),      // gatilhos: tabelas gt_*
+		meudia.NewModule(db),        // a análise diária: tabelas md_*
+		recursos.NewModule(db),      // o que você tem e em que nível está: tabelas rc_*
+		colaboradores.NewModule(db), // as pessoas que ajudam você: tabela cb_colaboradores
+		revisoes.NewModule(db),      // o meio dia para rever os plugins: tabelas rp_*
 	}
 
 	api := r.Group("/api")

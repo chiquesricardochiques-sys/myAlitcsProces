@@ -72,10 +72,11 @@ func (s *Service) Semana(ctx context.Context, de, ate string) (*Semana, error) {
 // Tarefas e prazos dos projetos ainda abertos, só com o dia. Não derruba a agenda se falhar.
 func (s *Service) tarefasDosProjetos(ctx context.Context, de, ate string) []horarios.Item {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.id, r.titulo, r.status, p.id, p.nome, DATE_FORMAT(r.data_ref, '%Y-%m-%d')
+		SELECT r.id, r.titulo, r.status, p.id, p.nome, DATE_FORMAT(r.data_ref, '%Y-%m-%d'), COALESCE(a.id, 0), COALESCE(a.titulo, '')
 		FROM registros r
 		JOIN projetos p     ON p.id = r.projeto_id AND p.status = 'ativo'
 		JOIN plugin_tipos t ON t.id = r.tipo_id AND t.privado = 0
+		LEFT JOIN ag_planos a ON a.projeto_id = p.id
 		WHERE r.data_ref BETWEEN ? AND ?
 		ORDER BY r.data_ref, r.id`, de, ate)
 	if err != nil {
@@ -84,9 +85,9 @@ func (s *Service) tarefasDosProjetos(ctx context.Context, de, ate string) []hora
 	defer rows.Close()
 	var out []horarios.Item
 	for rows.Next() {
-		var id, pid uint64
-		var titulo, status, projeto, data string
-		if rows.Scan(&id, &titulo, &status, &pid, &projeto, &data) != nil {
+		var id, pid, aid uint64
+		var titulo, status, projeto, data, plano string
+		if rows.Scan(&id, &titulo, &status, &pid, &projeto, &data, &aid, &plano) != nil {
 			continue
 		}
 		if !painel.Aberto(status) {
@@ -94,7 +95,7 @@ func (s *Service) tarefasDosProjetos(ctx context.Context, de, ate string) []hora
 		}
 		out = append(out, horarios.Item{
 			Origem: horarios.OrigemProjetos, ID: id, Titulo: titulo, Sub: projeto, Data: data,
-			InicioMin: -1, ProjetoID: pid,
+			InicioMin: -1, ProjetoID: pid, PlanoID: aid, Plano: plano,
 		})
 	}
 	return out
@@ -145,21 +146,24 @@ func valida(in *Entrada) error {
 			return httpx.Invalido("a data final vem antes do início")
 		}
 	}
+	if in.SemHora {
+		in.InicioMin, in.DuracaoMin = 0, 30 // só o dia importa
+	}
 	if in.InicioMin < 0 || in.InicioMin >= 24*60 {
 		return httpx.Invalido("início fora do dia")
 	}
 	if in.DuracaoMin < 5 || in.DuracaoMin > 24*60 || in.InicioMin+in.DuracaoMin > 24*60 {
 		return httpx.Invalido("duração de 5 minutos até o fim do dia")
 	}
-	return nil
+	return validaRotina(in)
 }
 
 func (s *Service) checar(ctx context.Context, in Entrada, ignorarID uint64) error {
-	if in.Forcar {
+	if in.Forcar || in.SemHora {
 		return nil
 	}
 	l, err := horarios.Buscar(ctx, s.db, horarios.Candidato{
-		Data: in.Data, Repete: in.Repete, Ate: in.Ate, InicioMin: in.InicioMin, DuracaoMin: in.DuracaoMin,
+		Data: in.Data, InicioMin: in.InicioMin, DuracaoMin: in.DuracaoMin, Regra: in.regra(),
 		IgnorarOrigem: horarios.OrigemAgenda, IgnorarID: ignorarID,
 	})
 	if err != nil {
@@ -172,30 +176,59 @@ func (s *Service) checar(ctx context.Context, in Entrada, ignorarID uint64) erro
 }
 
 func (s *Service) Criar(ctx context.Context, in Entrada) (uint64, error) {
-	if err := valida(&in); err != nil {
-		return 0, err
-	}
-	if err := s.checar(ctx, in, 0); err != nil {
+	if err := s.preparar(ctx, &in, 0); err != nil {
 		return 0, err
 	}
 	return s.inserir(ctx, in)
 }
 
 func (s *Service) Atualizar(ctx context.Context, id uint64, in Entrada) error {
-	if err := valida(&in); err != nil {
-		return err
-	}
-	ok, err := s.existe(ctx, id)
+	atual, err := s.Obter(ctx, id)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return httpx.NaoEncontrado("compromisso")
+	if in.Rotina == nil {
+		manter(&in, atual)
 	}
-	if err := s.checar(ctx, in, id); err != nil {
+	if err := s.preparar(ctx, &in, id); err != nil {
 		return err
 	}
-	return s.gravar(ctx, id, in)
+	if err := s.gravar(ctx, id, in); err != nil {
+		return err
+	}
+	return s.levarMarcas(ctx, id, atual, in)
+}
+
+// Mudou de dia uma coisa que acontece uma vez só: o feito / não feito vai junto.
+func (s *Service) levarMarcas(ctx context.Context, id uint64, atual *Compromisso, in Entrada) error {
+	a, ok1 := horarios.Parse(atual.Data)
+	b, ok2 := horarios.Parse(in.Data)
+	dias := int(b.Sub(a).Hours() / 24)
+	if !ok1 || !ok2 || atual.Repete || in.Repete || dias == 0 || (atual.Ate != "" && in.Ate != "" && in.Ate != horarios.SomaDias(atual.Ate, dias)) {
+		return nil
+	}
+	ordem := "DESC" // um dia não pode passar por cima do outro
+	if dias < 0 {
+		ordem = "ASC"
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE ag_marcas SET data = data + INTERVAL ? DAY WHERE compromisso_id = ? ORDER BY data `+ordem, dias, id)
+	return err
+}
+
+func (s *Service) preparar(ctx context.Context, in *Entrada, id uint64) error {
+	if in.Rotina == nil && !in.Repete {
+		in.Ate = ""
+	}
+	if in.Rotina != nil && *in.Rotina == "" && in.Ate > in.Data {
+		in.SemHora = true // ocupa vários dias
+	}
+	if err := valida(in); err != nil {
+		return err
+	}
+	if err := s.dentroDoPlano(ctx, in); err != nil {
+		return err
+	}
+	return s.checar(ctx, *in, id)
 }
 
 func (s *Service) Excluir(ctx context.Context, id uint64) error {
@@ -213,68 +246,75 @@ func (s *Service) Excluir(ctx context.Context, id uint64) error {
 func (s *Service) Obter(ctx context.Context, id uint64) (*Compromisso, error) {
 	var c Compromisso
 	var dow int
-	var data, apartir, ate string
-	var obs sql.NullString
+	var rot, dias string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, titulo, categoria, local, obs, obrigatorio,
-		       COALESCE(DATE_FORMAT(data, '%Y-%m-%d'), ''), COALESCE(dia_semana, 255),
-		       COALESCE(DATE_FORMAT(a_partir, '%Y-%m-%d'), ''), COALESCE(DATE_FORMAT(ate, '%Y-%m-%d'), ''),
-		       inicio_min, duracao_min
+		SELECT id, titulo, categoria, local, COALESCE(obs, ''), obrigatorio,
+		       DATE_FORMAT(COALESCE(data, a_partir), '%Y-%m-%d'), COALESCE(dia_semana, 255), COALESCE(DATE_FORMAT(ate, '%Y-%m-%d'), ''),
+		       inicio_min, duracao_min, COALESCE(repete, ''), COALESCE(dias_semana, ''), COALESCE(dia_mes, 0), COALESCE(vezes, 0),
+		       COALESCE(plano_id, 0), sem_hora
 		FROM ag_compromissos WHERE id = ?`, id).
-		Scan(&c.ID, &c.Titulo, &c.Categoria, &c.Local, &obs, &c.Obrigatorio, &data, &dow, &apartir, &ate, &c.InicioMin, &c.DuracaoMin)
+		Scan(&c.ID, &c.Titulo, &c.Categoria, &c.Local, &c.Obs, &c.Obrigatorio, &c.Data, &dow, &c.Ate,
+			&c.InicioMin, &c.DuracaoMin, &rot, &dias, &c.DiaMes, &c.Vezes, &c.PlanoID, &c.SemHora)
 	if err == sql.ErrNoRows {
 		return nil, httpx.NaoEncontrado("compromisso")
 	}
 	if err != nil {
-		return nil, err
+		return nil, horarios.ErroBanco(err)
 	}
-	c.Obs = obs.String
-	c.Repete = dow != 255
-	c.Data = data
-	if c.Repete {
-		c.Data = apartir
+	c.Dias = []string{}
+	if dias != "" {
+		c.Dias = strings.Split(dias, ",")
 	}
-	c.Ate = ate
+	if dow != 255 {
+		rot, c.Dias = "semana", []string{horarios.NomesDias[dow]}
+	}
+	c.Rotina, c.Repete = &rot, rot != ""
 	return &c, nil
 }
 
-func (s *Service) existe(ctx context.Context, id uint64) (bool, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ag_compromissos WHERE id = ?`, id).Scan(&n)
-	return n > 0, err
-}
+// O que vai para o banco, na ordem de colunasQuando.
+const colunasQuando = `data = ?, a_partir = ?, ate = ?, dia_semana = ?, repete = ?, dias_semana = ?, dia_mes = ?, vezes = ?, plano_id = ?, sem_hora = ?`
 
-// Como o banco guarda: um dia (data) ou toda semana (dia_semana + a_partir).
-func colunas(in Entrada) (data, dow, apartir, ate any) {
-	if in.Ate != "" {
-		ate = in.Ate
+func (in Entrada) valores() []any {
+	nulo := func(tem bool, v any) any {
+		if tem {
+			return v
+		}
+		return nil
 	}
-	if in.Repete {
+	rot := *in.Rotina
+	repete := rot != ""
+	simples := in.semanaSimples()
+	dow := 0
+	if simples {
 		t, _ := horarios.Parse(in.Data)
-		return nil, int(t.Weekday()), in.Data, ate
+		dow = int(t.Weekday())
 	}
-	return in.Data, nil, nil, nil
+	return []any{
+		nulo(!repete, in.Data), nulo(repete, in.Data), nulo(in.Ate != "", in.Ate),
+		nulo(simples, dow), nulo(repete && !simples, rot),
+		nulo(rot == "semana" && !simples, strings.Join(in.Dias, ",")), nulo(rot == "mes", in.DiaMes),
+		nulo(in.Vezes > 0, in.Vezes), nulo(in.PlanoID > 0, in.PlanoID), in.SemHora,
+	}
 }
 
 func (s *Service) inserir(ctx context.Context, in Entrada) (uint64, error) {
-	d, w, a, f := colunas(in)
+	args := append([]any{in.Titulo, in.Categoria, in.Local, in.Obs, in.Obrigatorio, in.InicioMin, in.DuracaoMin}, in.valores()...)
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO ag_compromissos (titulo, categoria, local, obs, obrigatorio, data, dia_semana, a_partir, ate, inicio_min, duracao_min)
-		VALUES (?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?)`,
-		in.Titulo, in.Categoria, in.Local, in.Obs, in.Obrigatorio, d, w, a, f, in.InicioMin, in.DuracaoMin)
+		INSERT INTO ag_compromissos SET titulo = ?, categoria = ?, local = ?, obs = NULLIF(?, ''), obrigatorio = ?,
+		       inicio_min = ?, duracao_min = ?, `+colunasQuando, args...)
 	if err != nil {
-		return 0, err
+		return 0, horarios.ErroBanco(err)
 	}
 	id, err := res.LastInsertId()
 	return uint64(id), err
 }
 
 func (s *Service) gravar(ctx context.Context, id uint64, in Entrada) error {
-	d, w, a, f := colunas(in)
+	args := append([]any{in.Titulo, in.Categoria, in.Local, in.Obs, in.Obrigatorio, in.InicioMin, in.DuracaoMin}, in.valores()...)
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE ag_compromissos SET titulo = ?, categoria = ?, local = ?, obs = NULLIF(?, ''), obrigatorio = ?,
-		       data = ?, dia_semana = ?, a_partir = ?, ate = ?, inicio_min = ?, duracao_min = ? WHERE id = ?`,
-		in.Titulo, in.Categoria, in.Local, in.Obs, in.Obrigatorio, d, w, a, f, in.InicioMin, in.DuracaoMin, id)
+		       inicio_min = ?, duracao_min = ?, `+colunasQuando+` WHERE id = ?`, append(args, id)...)
 	return err
 }
 
@@ -286,16 +326,21 @@ func (s *Service) Marcar(ctx context.Context, id uint64, in MarcaEntrada) error 
 	if in.Estado != "" && in.Estado != "feito" && in.Estado != "pulado" {
 		return httpx.Invalido("estado deve ser feito, pulado ou vazio")
 	}
-	c, err := s.Obter(ctx, id)
+	in.Nota = strings.TrimSpace(in.Nota)
+	if in.Motivo != "" && (!Motivos[in.Motivo] || in.Estado != "pulado") {
+		return httpx.Invalido("motivo inválido")
+	}
+	if len([]rune(in.Nota)) > 255 {
+		return httpx.Invalido("a anotação vai até 255 letras")
+	}
+	l, err := horarios.Registros(ctx, s.db, `c.id = ?`, id)
 	if err != nil {
 		return err
 	}
-	rg := horarios.Regra{Data: c.Data, DiaSemana: -1, Ate: c.Ate}
-	if c.Repete {
-		t, _ := horarios.Parse(c.Data)
-		rg = horarios.Regra{DiaSemana: int(t.Weekday()), APartir: c.Data, Ate: c.Ate}
+	if len(l) == 0 {
+		return httpx.NaoEncontrado("compromisso")
 	}
-	if len(horarios.Expandir(rg, in.Data, in.Data)) == 0 {
+	if len(horarios.Expandir(l[0].Regra, in.Data, in.Data)) == 0 {
 		return httpx.Invalido("este compromisso não acontece nesse dia")
 	}
 	if in.Estado == "" {
@@ -303,7 +348,7 @@ func (s *Service) Marcar(ctx context.Context, id uint64, in MarcaEntrada) error 
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO ag_marcas (compromisso_id, data, estado) VALUES (?, ?, ?)
-		ON DUPLICATE KEY UPDATE estado = VALUES(estado)`, id, in.Data, in.Estado)
-	return err
+		INSERT INTO ag_marcas (compromisso_id, data, estado, motivo, nota) VALUES (?, ?, ?, NULLIF(?, ''), ?)
+		ON DUPLICATE KEY UPDATE estado = VALUES(estado), motivo = VALUES(motivo), nota = VALUES(nota)`, id, in.Data, in.Estado, in.Motivo, in.Nota)
+	return horarios.ErroBanco(err)
 }

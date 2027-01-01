@@ -32,13 +32,30 @@ type Item struct {
 	Local       string `json:"local,omitempty"`
 	TemaID      uint64 `json:"tema_id,omitempty"`
 	ProjetoID   uint64 `json:"projeto_id,omitempty"`
+	RevisaoID   uint64 `json:"revisao_id,omitempty"` // revisão dos plugins
 	Conflito    bool   `json:"conflito"`
+	PlanoID     uint64 `json:"plano_id,omitempty"` // o cabeçalho (coisa grande) de que faz parte
+	Plano       string `json:"plano,omitempty"`
+	Vez         int    `json:"vez,omitempty"` // "3 de 5", quando a rotina tem número de vezes
+	Vezes       int    `json:"vezes,omitempty"`
+	Obs         string `json:"obs,omitempty"`
+	De          string `json:"de,omitempty"` // tarefa que ocupa vários dias: o primeiro e o último
+	Ate         string `json:"ate,omitempty"`
+	Motivo      string `json:"motivo,omitempty"` // por que não deu para fazer neste dia
+	Nota        string `json:"nota,omitempty"`
 }
 
-// Como o banco guarda: um dia só (Data) ou toda semana (DiaSemana, 0=domingo).
+// Como o banco guarda: um dia só (Data), toda semana no mesmo dia (DiaSemana,
+// 0=domingo) ou uma rotina (Repete = dia | semana | mes).
 type Regra struct {
 	Data       string
 	DiaSemana  int // -1 quando não repete
+	Repete     string
+	Dias       [7]bool         // rotina da semana: posição 0 = domingo
+	DiaMes     int             // rotina do mês: 31 em mês curto vira o último dia
+	Vezes      int             // 0 = sem limite
+	Pulados    map[string]bool // dias pulados não gastam uma vez
+	FeitoEm    string          // tarefa de vários dias: depois de feita, não aparece mais
 	APartir    string
 	Ate        string
 	InicioMin  int
@@ -52,6 +69,7 @@ type Candidato struct {
 	Ate           string
 	InicioMin     int
 	DuracaoMin    int
+	Regra         *Regra // quando é uma rotina; vale no lugar de Repete e Ate
 	IgnorarOrigem string // ao editar, o próprio item não conta como choque
 	IgnorarID     uint64
 }
@@ -66,6 +84,11 @@ func Parse(s string) (time.Time, bool) {
 
 func Fmt(t time.Time) string { return t.Format(layout) }
 
+// Trocado só nos testes.
+var Agora = time.Now
+
+func Hoje() string { return Fmt(Agora()) }
+
 func SomaDias(s string, n int) string {
 	t, ok := Parse(s)
 	if !ok {
@@ -74,28 +97,83 @@ func SomaDias(s string, n int) string {
 	return Fmt(t.AddDate(0, 0, n))
 }
 
+// Um dia em que a regra acontece e qual vez é (só conta quando há limite).
+type Ocorrencia struct {
+	Data string
+	Vez  int
+}
+
 // Datas em que a regra acontece dentro de [de, ate].
 func Expandir(r Regra, de, ate string) []string {
-	if r.DiaSemana < 0 {
+	var out []string
+	for _, o := range Ocorrencias(r, de, ate) {
+		out = append(out, o.Data)
+	}
+	return out
+}
+
+func Ocorrencias(r Regra, de, ate string) []Ocorrencia {
+	if r.Repete == "" && r.DiaSemana < 0 && r.Ate > r.Data { // ocupa vários dias
+		if r.FeitoEm != "" && r.FeitoEm < r.Ate {
+			r.Ate = r.FeitoEm
+		}
+		return Ocorrencias(Regra{DiaSemana: -1, Repete: "dia", APartir: r.Data, Ate: r.Ate}, de, ate)
+	}
+	if r.Repete == "" && r.DiaSemana < 0 {
 		if r.Data >= de && r.Data <= ate && r.Data != "" {
-			return []string{r.Data}
+			return []Ocorrencia{{Data: r.Data}}
 		}
 		return nil
 	}
-	d, ok1 := Parse(de)
+	if r.Repete == "" {
+		r.Repete = "semana"
+		r.Dias[r.DiaSemana] = true
+	}
+	// com limite de vezes é preciso contar desde o começo
+	ini := de
+	if r.Vezes > 0 || r.APartir > ini {
+		ini = r.APartir
+	}
+	if r.Ate != "" && r.Ate < ate {
+		ate = r.Ate
+	}
+	d, ok1 := Parse(ini)
 	fim, ok2 := Parse(ate)
 	if !ok1 || !ok2 {
 		return nil
 	}
-	var out []string
-	for !d.After(fim) {
-		s := Fmt(d)
-		if int(d.Weekday()) == r.DiaSemana && (r.APartir == "" || s >= r.APartir) && (r.Ate == "" || s <= r.Ate) {
-			out = append(out, s)
+	var out []Ocorrencia
+	for vez := 0; !d.After(fim); d = d.AddDate(0, 0, 1) {
+		if !r.cai(d) {
+			continue
 		}
-		d = d.AddDate(0, 0, 1)
+		s := Fmt(d)
+		if r.Vezes > 0 {
+			if !r.Pulados[s] {
+				vez++
+			}
+			if vez > r.Vezes {
+				break
+			}
+		}
+		if s >= de {
+			out = append(out, Ocorrencia{Data: s, Vez: vez})
+		}
 	}
 	return out
+}
+
+func (r Regra) cai(d time.Time) bool {
+	switch r.Repete {
+	case "dia":
+		return true
+	case "semana":
+		return r.Dias[d.Weekday()]
+	case "mes":
+		ultimo := time.Date(d.Year(), d.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		return d.Day() == r.DiaMes || (r.DiaMes > ultimo && d.Day() == ultimo)
+	}
+	return false
 }
 
 // Dois intervalos [ini, ini+dur) se encostam? Terminar às 10:00 e começar às
@@ -106,6 +184,16 @@ func Sobrepoe(aIni, aDur, bIni, bDur int) bool {
 
 // Dias a conferir para o candidato.
 func (c Candidato) Datas() []string {
+	if r := c.Regra; r != nil && r.Repete != "" {
+		de, janela := c.Data, JanelaRepeticao
+		if h := Hoje(); h > de {
+			de = h // ao editar uma rotina antiga, interessa daqui para a frente
+		}
+		if r.Repete == "mes" {
+			janela = 62
+		}
+		return Expandir(*r, de, SomaDias(de, janela-1))
+	}
 	if !c.Repete {
 		return []string{c.Data}
 	}

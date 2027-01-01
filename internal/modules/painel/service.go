@@ -356,12 +356,12 @@ func (s *Service) agenda(ctx context.Context, hoje string) ([]Indicador, error) 
 		if it.Conflito {
 			choques++
 		}
-		if it.InicioMin < 0 || it.Estado != "" {
+		if it.Estado != "" {
 			continue
 		}
 		if it.Data == hoje && it.Origem == horarios.OrigemAgenda {
 			hojeTodos = append(hojeTodos, it)
-			if it.Obrigatorio && it.InicioMin+it.DuracaoMin > min {
+			if it.Obrigatorio && (it.InicioMin < 0 || it.InicioMin+it.DuracaoMin > min) {
 				obrigHoje = append(obrigHoje, it)
 			}
 		}
@@ -375,6 +375,10 @@ func (s *Service) agenda(ctx context.Context, hoje string) ([]Indicador, error) 
 			if i == 3 {
 				p = append(p, fmt.Sprintf("+%d", len(l)-3))
 				break
+			}
+			if it.InicioMin < 0 {
+				p = append(p, it.Titulo) // só tem o dia, como a conta fixa
+				continue
 			}
 			p = append(p, horarios.Hora(it.InicioMin)+" "+it.Titulo)
 		}

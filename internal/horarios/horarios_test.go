@@ -81,3 +81,36 @@ func TestHora(t *testing.T) {
 		t.Error("formato de hora")
 	}
 }
+
+func TestRotinas(t *testing.T) {
+	igual := func(nome string, got []string, want ...string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s = %v, queria %v", nome, got, want)
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("%s = %v, queria %v", nome, got, want)
+			}
+		}
+	}
+	// academia: terça, quinta e sexta (2027-01-05 é terça)
+	academia := Regra{DiaSemana: -1, Repete: "semana", Dias: [7]bool{2: true, 4: true, 5: true}, APartir: "2027-01-05"}
+	igual("academia", Expandir(academia, "2027-01-04", "2027-01-12"), "2027-01-05", "2027-01-07", "2027-01-08", "2027-01-12")
+	// assinatura: dia 31 cai no último dia dos meses curtos
+	igual("mes", Expandir(Regra{DiaSemana: -1, Repete: "mes", DiaMes: 31, APartir: "2027-01-01"}, "2027-01-01", "2027-04-30"),
+		"2027-01-31", "2027-02-28", "2027-03-31", "2027-04-30")
+	// conceito 3 vezes: pular um dia não gasta uma vez, e a conta vem do começo
+	tres := Regra{DiaSemana: -1, Repete: "dia", Vezes: 3, APartir: "2027-01-05"}
+	igual("tres", Expandir(tres, "2027-01-01", "2027-02-01"), "2027-01-05", "2027-01-06", "2027-01-07")
+	tres.Pulados = map[string]bool{"2027-01-06": true}
+	igual("tres com pulo", Expandir(tres, "2027-01-06", "2027-02-01"), "2027-01-06", "2027-01-07", "2027-01-08")
+	if o := Ocorrencias(tres, "2027-01-08", "2027-02-01"); len(o) != 1 || o[0].Vez != 3 {
+		t.Errorf("vez = %+v", o)
+	}
+	larga := Regra{DiaSemana: -1, Data: "2027-01-05", Ate: "2027-01-08"}
+	igual("vários dias", Expandir(larga, "2027-01-06", "2027-02-01"), "2027-01-06", "2027-01-07", "2027-01-08")
+	larga.FeitoEm = "2027-01-06"
+	igual("feita antes do prazo", Expandir(larga, "2027-01-01", "2027-02-01"), "2027-01-05", "2027-01-06")
+	igual("com fim", Expandir(Regra{DiaSemana: -1, Repete: "dia", APartir: "2027-01-05", Ate: "2027-01-06"}, "2027-01-01", "2027-02-01"), "2027-01-05", "2027-01-06")
+}

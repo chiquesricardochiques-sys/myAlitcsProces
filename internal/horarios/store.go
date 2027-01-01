@@ -15,15 +15,16 @@ func Carregar(ctx context.Context, db *sql.DB, de, ate string) ([]Item, error) {
 	var out []Item
 
 	// ---------- agenda ----------
-	marcas := map[string]string{}
-	mr, err := db.QueryContext(ctx, `SELECT compromisso_id, DATE_FORMAT(data, '%Y-%m-%d'), estado FROM ag_marcas WHERE data BETWEEN ? AND ?`, de, ate)
+	marcas := map[string][3]string{}
+	mr, err := db.QueryContext(ctx, `SELECT compromisso_id, DATE_FORMAT(data, '%Y-%m-%d'), estado, COALESCE(motivo, ''), nota FROM ag_marcas WHERE data BETWEEN ? AND ?`, de, ate)
 	if err != nil {
-		return nil, err
+		return nil, ErroBanco(err)
 	}
 	for mr.Next() {
 		var id uint64
-		var d, e string
-		if err := mr.Scan(&id, &d, &e); err != nil {
+		var d string
+		var e [3]string
+		if err := mr.Scan(&id, &d, &e[0], &e[1], &e[2]); err != nil {
 			mr.Close()
 			return nil, err
 		}
@@ -31,49 +32,25 @@ func Carregar(ctx context.Context, db *sql.DB, de, ate string) ([]Item, error) {
 	}
 	mr.Close()
 
-	rows, err := db.QueryContext(ctx, `
-		SELECT id, titulo, categoria, local, obrigatorio,
-		       COALESCE(DATE_FORMAT(data, '%Y-%m-%d'), ''), COALESCE(dia_semana, 255),
-		       COALESCE(DATE_FORMAT(a_partir, '%Y-%m-%d'), ''), COALESCE(DATE_FORMAT(ate, '%Y-%m-%d'), ''),
-		       inicio_min, duracao_min
-		FROM ag_compromissos
-		WHERE (data IS NOT NULL AND data BETWEEN ? AND ?)
-		   OR (data IS NULL AND (a_partir IS NULL OR a_partir <= ?) AND (ate IS NULL OR ate >= ?))`, de, ate, ate, de)
+	regs, err := Registros(ctx, db, `(c.data <= ? AND COALESCE(c.ate, c.data) >= ?)
+		OR (c.data IS NULL AND (c.a_partir IS NULL OR c.a_partir <= ?) AND (c.ate IS NULL OR c.ate >= ?))`, ate, de, ate, de)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var (
-			id          uint64
-			titulo, cat string
-			local       string
-			obrig       bool
-			data        string
-			dow         int
-			apartir     string
-			fim         string
-			ini, dur    int
-		)
-		if err := rows.Scan(&id, &titulo, &cat, &local, &obrig, &data, &dow, &apartir, &fim, &ini, &dur); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if dow == 255 {
-			dow = -1
-		}
-		for _, d := range Expandir(Regra{Data: data, DiaSemana: dow, APartir: apartir, Ate: fim, InicioMin: ini, DuracaoMin: dur}, de, ate) {
-			out = append(out, Item{
-				Origem: OrigemAgenda, ID: id, Titulo: titulo, Sub: cat, Data: d,
-				InicioMin: ini, DuracaoMin: dur, Obrigatorio: obrig, Repete: dow >= 0,
-				Estado: marcas[fmt.Sprintf("%d|%s", id, d)], Local: local,
-			})
+	hoje := Hoje()
+	for _, r := range regs {
+		for _, o := range Ocorrencias(r.Regra, de, ate) {
+			if r.Parado && o.Data >= hoje {
+				continue // plano pausado ou concluído: fica só o que já passou
+			}
+			it := r.Item
+			m := marcas[fmt.Sprintf("%d|%s", r.ID, o.Data)]
+			it.Data, it.Vez, it.Estado, it.Motivo, it.Nota = o.Data, o.Vez, m[0], m[1], m[2]
+			out = append(out, it)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
+
+	out = append(out, revisoes(ctx, db, de, ate)...)
 
 	// ---------- grade de estudo (pode não existir se o 04 não foi rodado) ----------
 	em := map[string]string{}
@@ -93,10 +70,11 @@ func Carregar(ctx context.Context, db *sql.DB, de, ate string) ([]Item, error) {
 	gm.Close()
 
 	gr, err := db.QueryContext(ctx, `
-		SELECT g.id, t.id, t.nome, g.inicio_min, g.duracao_min,
+		SELECT g.id, t.id, t.nome, COALESCE(p.id, 0), COALESCE(p.titulo, ''), g.inicio_min, g.duracao_min,
 		       COALESCE(DATE_FORMAT(g.data, '%Y-%m-%d'), ''), COALESCE(g.dia_semana, 255),
 		       COALESCE(DATE_FORMAT(g.a_partir, '%Y-%m-%d'), '')
 		FROM ap_grade g JOIN ap_temas t ON t.id = g.tema_id
+		LEFT JOIN ag_planos p ON p.tema_id = t.id
 		WHERE (g.data IS NOT NULL AND g.data BETWEEN ? AND ?)
 		   OR (g.data IS NULL AND (g.a_partir IS NULL OR g.a_partir <= ?))`, de, ate, ate)
 	if err != nil {
@@ -105,14 +83,14 @@ func Carregar(ctx context.Context, db *sql.DB, de, ate string) ([]Item, error) {
 	defer gr.Close()
 	for gr.Next() {
 		var (
-			id, tema uint64
-			nome     string
-			ini, dur int
-			data     string
-			dow      int
-			apartir  string
+			id, tema, pid uint64
+			nome, plano   string
+			ini, dur      int
+			data          string
+			dow           int
+			apartir       string
 		)
-		if err := gr.Scan(&id, &tema, &nome, &ini, &dur, &data, &dow, &apartir); err != nil {
+		if err := gr.Scan(&id, &tema, &nome, &pid, &plano, &ini, &dur, &data, &dow, &apartir); err != nil {
 			return out, err
 		}
 		if dow == 255 {
@@ -121,12 +99,40 @@ func Carregar(ctx context.Context, db *sql.DB, de, ate string) ([]Item, error) {
 		for _, d := range Expandir(Regra{Data: data, DiaSemana: dow, APartir: apartir}, de, ate) {
 			out = append(out, Item{
 				Origem: OrigemEstudo, ID: id, Titulo: nome, Sub: "estudo", Data: d,
-				InicioMin: ini, DuracaoMin: dur, Repete: dow >= 0, TemaID: tema,
+				InicioMin: ini, DuracaoMin: dur, Repete: dow >= 0, TemaID: tema, PlanoID: pid, Plano: plano,
 				Estado: em[fmt.Sprintf("%d|%s", id, d)],
 			})
 		}
 	}
 	return out, gr.Err()
+}
+
+// O meio dia de revisão dos plugins ocupa a agenda como um prazo de projeto, que
+// todos os aplicativos já conhecem. Sem a tabela (6-revisoes.sql), não aparece.
+func revisoes(ctx context.Context, db *sql.DB, de, ate string) []Item {
+	rows, err := db.QueryContext(ctx, `SELECT id, titulo, DATE_FORMAT(data, '%Y-%m-%d'), inicio_min, duracao_min, feita_em IS NOT NULL
+		FROM rp_revisoes WHERE data BETWEEN ? AND ?`, de, ate)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []Item
+	for rows.Next() {
+		it := Item{Origem: OrigemProjetos, Sub: "Revisão dos plugins"}
+		var feita bool
+		if rows.Scan(&it.RevisaoID, &it.Titulo, &it.Data, &it.InicioMin, &it.DuracaoMin, &feita) != nil {
+			continue
+		}
+		if !strings.HasPrefix(it.Titulo, "Revisão") {
+			it.Titulo = "Revisão: " + it.Titulo // na agenda, só "Negócio" não diria o que é
+		}
+		it.ID = 1_000_000_000 + it.RevisaoID // longe dos números da agenda: quem não conhece a revisão não abre um compromisso por engano
+		if feita {
+			it.Estado = "feito"
+		}
+		out = append(out, it)
+	}
+	return out
 }
 
 // Choques de um horário que a pessoa quer marcar.
